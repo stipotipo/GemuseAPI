@@ -44,7 +44,7 @@ import zipfile
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+from fastapi.responses import (PlainTextResponse, FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
 from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
 
@@ -385,7 +385,7 @@ def resolve_model(name: str | None, default: str = "muse-image") -> str:
 
 # ------------------------- 鉴权 -------------------------
 WORKER_ALLOWED = ("/v1/models", "/v1/chat/completions", "/v1/responses",
-                  "/v1/workspace/list", "/v1/workspace/read", "/v1/workspace/search")
+                  "/v1/workspace/list", "/v1/workspace/read", "/v1/workspace/search", "/v1/quota")
 
 def auth(request: Request, authorization: str | None = Header(default=None)):
     if not CFG.api_key:
@@ -1409,6 +1409,56 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         engine.close_current_page()
         _clear_account_proxy()
 
+
+# ------------------------- rate limit / metrics / audit -------------------------
+import hashlib as _hashlib, collections as _collections
+_RL = _collections.defaultdict(list)
+_RL_LIMITS = {"/v1/chat/completions": 20, "/v1/responses": 20,
+              "/v1/images/generations": 10, "/v1/videos": 5}
+_RL_DEFAULT = 120  # requests per minute per key
+_STATS = {"requests": 0, "errors": 0, "rate_limited": 0, "started": int(time.time())}
+
+@app.middleware("http")
+async def _rate_limit(request, call_next):
+    path = request.url.path
+    if path.startswith("/v1/") or path.startswith("/admin/"):
+        key = request.headers.get("authorization", "anon")
+        bucket = _hashlib.sha256(key.encode()).hexdigest()[:12] + path
+        now = time.time()
+        hits = [t for t in _RL[bucket] if now - t < 60]
+        limit = _RL_LIMITS.get(path, _RL_DEFAULT)
+        if len(hits) >= limit:
+            _STATS["rate_limited"] += 1
+            return JSONResponse({"error": "rate limit exceeded, retry in a minute"}, status_code=429)
+        hits.append(now); _RL[bucket] = hits
+    _STATS["requests"] += 1
+    resp = await call_next(request)
+    if resp.status_code >= 500:
+        _STATS["errors"] += 1
+    return resp
+
+def _audit(action: str, detail: str):
+    try:
+        log = _Path("data/audit.log"); log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as f:
+            f.write(_json.dumps({"ts": int(time.time()), "action": action, "detail": detail}) + "\n")
+    except Exception:
+        pass
+
+@app.get("/metrics")
+def metrics(_=Depends(auth)):
+    accs = store.list_accounts()
+    lines = [
+        "# gemuseapi metrics",
+        f"gemuseapi_uptime_seconds {int(time.time()) - _STATS['started']}",
+        f"gemuseapi_requests_total {_STATS['requests']}",
+        f"gemuseapi_errors_total {_STATS['errors']}",
+        f"gemuseapi_rate_limited_total {_STATS['rate_limited']}",
+        f"gemuseapi_accounts_total {len(accs)}",
+        f"gemuseapi_accounts_enabled {sum(1 for a in accs if a.get('enabled', True) and not a.get('paused'))}",
+        f"gemuseapi_browser_running {1 if engine.browser_alive() else 0}",
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n")
 
 # ------------------------- 基础接口 -------------------------
 @app.get("/healthz")
@@ -2531,6 +2581,15 @@ async def query_any_quota(_=Depends(auth)):
     return await query_quota(acc["id"], _)
 
 
+@app.get("/v1/quota")
+def v1_quota(_=Depends(auth)):
+    """Cached pool quota for worker clients (no live probe)."""
+    acc = store.pick_account(rotate=False)
+    if not acc:
+        raise HTTPException(400, "no account in pool")
+    return {"account": acc.get("label"), "quota": acc.get("quota")}
+
+
 # ------------------------- 管理：接入信息 / API Key -------------------------
 def _public_base() -> str:
     return (CFG.public_base or "").rstrip("/")
@@ -3330,6 +3389,7 @@ def register_workspace(payload: dict = Body(...), _=Depends(auth)):
 
 @app.post("/v1/workspace/list")
 def ws_list(payload: dict = Body(...), _=Depends(auth)):
+    _audit("workspace_list", str(payload.get('root','')) + '/' + str(payload.get('path','')))
     target = _ws_resolve(str(payload.get("root","")), str(payload.get("path","")))
     if not target.is_dir():
         raise HTTPException(404, "not a folder")
@@ -3339,6 +3399,7 @@ def ws_list(payload: dict = Body(...), _=Depends(auth)):
 
 @app.post("/v1/workspace/read")
 def ws_read(payload: dict = Body(...), _=Depends(auth)):
+    _audit("workspace_read", str(payload.get('root','')) + '/' + str(payload.get('path','')))
     target = _ws_resolve(str(payload.get("root","")), str(payload.get("path","")))
     if not target.is_file() or target.stat().st_size > 1_000_000:
         raise HTTPException(404, "file missing or over 1MB")
@@ -3346,6 +3407,7 @@ def ws_read(payload: dict = Body(...), _=Depends(auth)):
 
 @app.post("/v1/workspace/search")
 def ws_search(payload: dict = Body(...), _=Depends(auth)):
+    _audit("workspace_search", str(payload.get('root','')) + '/' + str(payload.get('path','')))
     root = _ws_resolve(str(payload.get("root","")), "")
     query = str(payload.get("query",""))
     if not query:
@@ -3367,6 +3429,7 @@ def ws_search(payload: dict = Body(...), _=Depends(auth)):
 
 @app.post("/v1/workspace/edit")
 def ws_edit(payload: dict = Body(...), _=Depends(auth)):
+    _audit("workspace_edit", str(payload.get('root','')) + '/' + str(payload.get('path','')))
     # owner only: worker key is denied by auth scope
     target = _ws_resolve(str(payload.get("root","")), str(payload.get("path","")))
     old, new = str(payload.get("old_text","")), str(payload.get("new_text",""))
