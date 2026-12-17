@@ -7,8 +7,8 @@ services:
     container_name: muse2api
     restart: always
     ports:
+      # Localhost only by default. Add your own private-network bind in a local override if needed.
       - "127.0.0.1:18610:18610"
-      - "100.100.175.45:18610:18610"
     environment:
       # 管理与 API 鉴权 Key（从 .env 或宿主环境读取，留空则自动生成）
       - MUSE2API_KEY=${MUSE2API_KEY:-}
